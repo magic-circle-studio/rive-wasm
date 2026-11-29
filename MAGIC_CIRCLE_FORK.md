@@ -78,6 +78,20 @@ Upstream defaults stay as upstream ships them: deferred decoding and inkbleed
   with no material, one path-record fetch per vertex and a branch per
   fragment.
 
+### Added in 2.54.0-mc.3
+
+- **Standard `GL_LESS` depth ordering on GL.** Upstream switched depth-stencil
+  (MSAA) rendering to reversed depth (`GL_GREATER` with `glClearDepthf(0)`). On
+  Adreno 6xx native GLES drivers (such as Adreno 618/619 under Android
+  WebView), `GL_GREATER` paired with end-of-pass
+  `glInvalidateFramebuffer(DEPTH, STENCIL)` leaves stale LRZ across bin row
+  wraps when `align32(width) % 160 != 0`, culling vertical strips in bin column
+  0 on Frame 2+. GL now tests with `GL_LESS` against `glClearDepthf(1)` and
+  packs normalized depth as `-(depth + 0.5) * 2^-23` in `(-1, 0)`, keeping all
+  2^23 D24 payloads bit-exact and keeping GMEM invalidation enabled.
+- **Pre-Gen 9 Intel MSAA fallback** (carried from `2.42.2-mc.9`, described
+  above under *A lean renderer*).
+
 ## Build
 
 Initialize the source tree, then build only the package Magic Circle ships:
