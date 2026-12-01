@@ -106,6 +106,19 @@ Upstream defaults stay as upstream ships them: deferred decoding and inkbleed
   `if (isOuterCubicPatch)` branch eliminates dynamic `ubfe` and restores MSAA
   fills on Gen 7 / 7.5 Intel hardware.
 
+### Added in 2.54.0-mc.5
+
+- **Restore `isStroke()` decode in `draw_depthstencil_path.glsl`.** The
+  `2.54.0-mc.4` refactor also replaced `DS_POLAR_STROKE`'s dynamic
+  `patchStrideLog2`/`lanesPerSpokeLog2` decode with a chain of `isAAPolarStroke`
+  ternaries. On Intel Gen 7/7.5 D3D11 drivers, that ternary chain miscompiled
+  `patchIdx` into the `>> 6` AA-stroke stride instead of `>> 5`, indexing fill
+  patches as strokes and stretching them into 45-degree bands. Keeping
+  upstream's stroke decode under `#if defined(@DS_POLAR_STROKE) ||
+  defined(@DS_HAIRLINE_STROKE)` while keeping the constant-width
+  `if (isOuterCubicPatch)` fill decode gives Gen 7/7.5 clean fills and clean
+  strokes.
+
 ## Build
 
 Initialize the source tree, then build only the package Magic Circle ships:
