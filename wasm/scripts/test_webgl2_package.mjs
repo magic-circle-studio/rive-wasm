@@ -326,7 +326,11 @@ const testPage = String.raw`<!doctype html>
             const original = gl[name].bind(gl);
             gl[name] = (...args) => fn(original, ...args);
           }
-          wrap("getExtension", (original, name) => name !== "KHR_parallel_shader_compile"
+          // Chrome 158+ exposes pixel local storage on SwiftShader by default;
+          // hide it here so this contract test exercises the depth-stencil
+          // (MSAA) ubershaders, opt-in material programs, and stencil clips.
+          wrap("getExtension", (original, name) => name === "WEBGL_shader_pixel_local_storage"
+            ? null : name !== "KHR_parallel_shader_compile"
             ? original(name) : parallel ? parallelCompile ?? { COMPLETION_STATUS_KHR } : null);
           wrap("getProgramParameter", (original, program, name) => name !== COMPLETION_STATUS_KHR
             ? original(program, name) : linksComplete && (!parallelCompile || original(program, name)));

@@ -92,6 +92,20 @@ Upstream defaults stay as upstream ships them: deferred decoding and inkbleed
 - **Pre-Gen 9 Intel MSAA fallback** (carried from `2.42.2-mc.9`, described
   above under *A lean renderer*).
 
+### Added in 2.54.0-mc.4
+
+- **Constant-width shifts/masks in `draw_depthstencil_path.glsl`.** Intel Gen 7
+  and Gen 7.5 D3D11 drivers (Ivy Bridge `0x0152`, Haswell `0x0412` / `0x0A16` /
+  `0x0416`, `igd10iumd64.dll`) miscompile FXC's dynamic-width `ubfe` emitted for
+  `vertexIdxNoFlags & ((1 << patchStrideLog2) - 1)` paired with the
+  self-aliasing `isFillMidpointVertex` `movc` chain, corrupting both midpoint
+  vertex positions and `colorWriteDisabled` (`v_paint = 0`) on MSAA fills.
+  Replacing the dynamic stride/lane shifts and masks with compile-time constant
+  shifts/masks (`DS_OUTER_CUBIC_STRIDE_LOG2`, `DS_MIDPOINT_FAN_STRIDE_LOG2`,
+  `DS_AA_STROKE_STRIDE_LOG2`, `DS_STROKE_STRIDE_LOG2`) and an explicit
+  `if (isOuterCubicPatch)` branch eliminates dynamic `ubfe` and restores MSAA
+  fills on Gen 7 / 7.5 Intel hardware.
+
 ## Build
 
 Initialize the source tree, then build only the package Magic Circle ships:
