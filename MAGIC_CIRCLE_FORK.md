@@ -18,7 +18,8 @@ The fork adds only what Magic Garden calls:
 - **Caller-owned textures:** `setTargetTexture` / `clearTargetTexture` render
   into a WebGL texture, and `makeImageFromGLTexture` wraps one as a Rive
   image. A texture target never inkbleeds; it draws with pixel local storage
-  where available and with 4x MSAA otherwise.
+  where available and with MSAA otherwise (4x by default, configurable via
+  `setMsaaSampleCount`).
 - **Gold and Rainbow surface materials** on vector paths, selected with the
   renderer's `setSurfaceMaterial`. Each path keeps the mapping it had when
   first drawn, so the material follows animated parts. Raster images draw
@@ -118,6 +119,36 @@ Upstream defaults stay as upstream ships them: deferred decoding and inkbleed
   defined(@DS_HAIRLINE_STROKE)` while keeping the constant-width
   `if (isOuterCubicPatch)` fill decode gives Gen 7/7.5 clean fills and clean
   strokes.
+
+### Added in 2.54.0-mc.6
+
+- **Sample a blitted copy of the tessellation texture on Intel D3D11.** On
+  Intel D3D11 (reproduced in telemetry on Tiger Lake
+  `0x9A49`/`0x9A60`/`0x9A68`/`0x9A78`, and reported on Iris Xe `0xA7A0`),
+  vector paths can streak diagonally or go missing under both PLS and heavy
+  MSAA draws, apparently because the vertex shader reads zeroed or stale
+  `RGBA32UI` texels right after the tessellation pass renders them. When the
+  renderer string names Intel and `Direct3D11`, `RenderContextGLImpl` renders
+  tessellation into `m_tessellateRenderTexture` and blits the active
+  `desc.tessDataHeight` rows into `m_tessVertexTexture`, so the texture vertex
+  shaders sample is never drawn into.
+- **Reuse `setTargetTexture()`'s Emscripten `GL.textures` slot in place.**
+  Alternating cohort atlas sheets call `setTargetTexture()` on every active
+  frame, and sheet resizes call `clearTargetTexture()` then
+  `setTargetTexture()`. Keeping the renderer's slot reserved until `delete()`
+  and swapping the texture in place keeps `GL.textures` from growing without
+  bound.
+- **Configurable MSAA sample count via `setMsaaSampleCount(count)`.** Without
+  pixel local storage or atomics, frames default to 4 samples; `<= 1` selects
+  single-sample depth-stencil (when targeting a texture or a depth+stencil
+  canvas), and larger counts round up to one both `GL_RGBA8` and
+  `GL_DEPTH24_STENCIL8` support (clamped to `GL_MAX_SAMPLES`), else down to
+  the largest. With PLS or atomics, it returns `0` and changes nothing.
+  Changing the resolved count resets `drawPipelineWarmup()`, and
+  `TextureRenderTargetGL` reallocates its MSAA renderbuffers on the next frame.
+  Nested cached-artboard canvas passes (both immediate and deferred) share one
+  `canvasFrameDescriptor()` helper, follow the resolved sample count, and skip
+  inkbleed while a texture target is active.
 
 ## Build
 

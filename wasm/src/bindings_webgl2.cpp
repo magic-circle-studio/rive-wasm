@@ -672,6 +672,11 @@ public:
     WebGL2Renderer(std::unique_ptr<RenderContext> renderContext, int width, int height) :
         RiveRenderer(renderContext.get()), m_renderContext(std::move(renderContext))
     {
+        const auto& features = m_renderContext->platformFeatures();
+        if (features.supportsRasterOrderingMode || features.supportsAtomicMode)
+        {
+            m_fallbackMsaaSampleCount = 0;
+        }
         resize(width, height);
         WebGL2Factory::Instance()->registerContext(this);
     }
@@ -737,7 +742,101 @@ public:
     }
     bool canInkbleed() const { return m_canInkbleed; }
 
-    bool inkbleedActive() const { return m_inkbleed && m_canInkbleed; }
+    // m_canInkbleed describes FBO 0; texture targets never inkbleed.
+    bool inkbleedActive() const
+    {
+        return m_inkbleed && m_canInkbleed && !m_textureRenderTarget;
+    }
+
+#ifdef RIVE_CANVAS
+    // Canvas content draws like a screen frame into the active target:
+    // inkbleed, or depth-stencil at the fallback sample count. Read live, since
+    // deferred replay can draw canvases before it opens the screen frame.
+    RenderContext::FrameDescriptor canvasFrameDescriptor(gpu::RenderCanvas* canvas,
+                                                         uint32_t clearColor) const
+    {
+        RenderContext::FrameDescriptor frame = {
+            .renderTargetWidth = canvas->width(),
+            .renderTargetHeight = canvas->height(),
+            .loadAction = gpu::LoadAction::clear,
+            .clearColor = clearColor,
+        };
+        if (inkbleedActive())
+        {
+            frame.enableInkbleed = true;
+        }
+        else
+        {
+            frame.msaaSampleCount = m_fallbackMsaaSampleCount;
+        }
+        return frame;
+    }
+#endif
+
+    int setMsaaSampleCount(int requested)
+    {
+        if (m_fallbackMsaaSampleCount == 0)
+        {
+            return 0;
+        }
+        int resolved = 1;
+        if (requested > 1)
+        {
+            ScopedGLContextMakeCurrent makeCurrent(m_contextGL);
+            GLint maxSamples = 0;
+            glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+            // WebGL2 can't query GL_NUM_SAMPLE_COUNTS; unused slots stay 0.
+            constexpr GLsizei kMaxSampleCounts = 16;
+            GLint colorSamples[kMaxSampleCounts] = {};
+            GLint depthStencilSamples[kMaxSampleCounts] = {};
+            glGetInternalformativ(GL_RENDERBUFFER,
+                                  GL_RGBA8,
+                                  GL_SAMPLES,
+                                  kMaxSampleCounts,
+                                  colorSamples);
+            glGetInternalformativ(GL_RENDERBUFFER,
+                                  GL_DEPTH24_STENCIL8,
+                                  GL_SAMPLES,
+                                  kMaxSampleCounts,
+                                  depthStencilSamples);
+            GLint smallestAtLeast = 0;
+            GLint largestCommon = 0;
+            for (GLint samples : colorSamples)
+            {
+                if (samples <= 1 || samples > maxSamples)
+                {
+                    continue;
+                }
+                if (std::find(std::begin(depthStencilSamples),
+                              std::end(depthStencilSamples),
+                              samples) == std::end(depthStencilSamples))
+                {
+                    continue;
+                }
+                largestCommon = std::max(largestCommon, samples);
+                if (samples >= requested &&
+                    (smallestAtLeast == 0 || samples < smallestAtLeast))
+                {
+                    smallestAtLeast = samples;
+                }
+            }
+            if (largestCommon == 0)
+            {
+                // Lost context or no shared multisample format support: keep
+                // the current count instead of silently downgrading to 1x.
+                return m_fallbackMsaaSampleCount;
+            }
+            resolved = smallestAtLeast > 0 ? smallestAtLeast : largestCommon;
+        }
+        if (resolved != m_fallbackMsaaSampleCount)
+        {
+            m_fallbackMsaaSampleCount = resolved;
+            // Drivers (e.g. ANGLE Metal) key graphics pipelines by sample
+            // count, so changing it invalidates prior draw warm-ups.
+            m_pipelineWarmupCount = 0;
+        }
+        return m_fallbackMsaaSampleCount;
+    }
 
     // "clear()" is our hook for the beginning of a frame.
     // TODO: Give this a better name!!
@@ -780,7 +879,7 @@ public:
         // artifacts with certain blend modes (e.g. colorBurn).
         frameDescriptor.ditherMode = gpu::DitherMode::none;
 #endif
-        if (!m_textureRenderTarget && inkbleedActive())
+        if (inkbleedActive())
         {
             frameDescriptor.enableInkbleed = true;
         }
@@ -789,11 +888,18 @@ public:
             // Use MSAA if we were given a canvas with 'antialias: true'.
             frameDescriptor.msaaSampleCount = m_renderTarget->sampleCount();
         }
-        else if (!m_renderContext->platformFeatures().supportsRasterOrderingMode &&
-                 !m_renderContext->platformFeatures().supportsAtomicMode)
+        else if (!m_textureRenderTarget && m_fallbackMsaaSampleCount == 1 && !m_canInkbleed)
         {
-            // Always use MSAA if we don't have WEBGL_shader_pixel_local_storage.
+            // FramebufferRenderTargetGL draws 1x straight into FBO 0, which
+            // lacks 24-bit depth and 8-bit stencil here; keep using the
+            // offscreen 4x MSAA target for canvas frames.
             frameDescriptor.msaaSampleCount = 4;
+        }
+        else
+        {
+            // Without pixel local storage or atomics, draw in depth-stencil
+            // mode at this sample count. With either, it stays 0.
+            frameDescriptor.msaaSampleCount = m_fallbackMsaaSampleCount;
         }
         // Kept so an offscreen canvas can interrupt this frame and put it
         // back the way it found it.
@@ -1231,24 +1337,7 @@ public:
         // so far and give the context to the canvas.
         m_renderContext->flush({.renderTarget = outerTarget});
 
-        RenderContext::FrameDescriptor canvasFrame = {
-            .renderTargetWidth = canvas->width(),
-            .renderTargetHeight = canvas->height(),
-            .loadAction = gpu::LoadAction::clear,
-            .clearColor = clearColor,
-        };
-        if (m_screenFrame.enableInkbleed)
-        {
-            canvasFrame.enableInkbleed = true;
-            canvasFrame.inkbleedOverride = m_screenFrame.inkbleedOverride;
-        }
-        else if (!m_renderContext->platformFeatures().supportsRasterOrderingMode &&
-                 !m_renderContext->platformFeatures().supportsAtomicMode)
-        {
-            // Mirror the screen's fallback: without pixel local storage or
-            // atomics there is no way to render correctly except MSAA.
-            canvasFrame.msaaSampleCount = 4;
-        }
+        RenderContext::FrameDescriptor canvasFrame = canvasFrameDescriptor(canvas, clearColor);
 
         m_canvasPasses.push_back({
             .frame = canvasFrame,
@@ -1587,6 +1676,9 @@ private:
     } m_pipelineWarmupMesh;
     bool m_inkbleed = false;
     bool m_canInkbleed = false;
+    // The depth-stencil sample count for frames without pixel local storage or
+    // atomics; 0 when the renderer has either.
+    int m_fallbackMsaaSampleCount = 4;
 #ifdef RIVE_CANVAS
     // One entry per canvas pass that is currently open, outermost first. A
     // single slot would do for one cached artboard, but they nest: the inner
@@ -1908,17 +2000,8 @@ public:
         m_activeCanvas = canvas;
         // Back the canvas before content renders so the flush target is valid.
         m_renderer->renderContextGL()->ensureCanvasBacking(canvas);
-        RenderContext::FrameDescriptor frameDescriptor = {
-            .renderTargetWidth = canvas->width(),
-            .renderTargetHeight = canvas->height(),
-            .loadAction = gpu::LoadAction::clear,
-            .clearColor = clearColor,
-        };
-        if (m_renderer->inkbleedActive())
-        {
-            frameDescriptor.enableInkbleed = true;
-        }
-        m_renderer->gpuRenderContext()->beginFrame(std::move(frameDescriptor));
+        m_renderer->gpuRenderContext()->beginFrame(
+            m_renderer->canvasFrameDescriptor(canvas, clearColor));
         // Draws go through the renderer so async decoded images get prepped.
         // save isolates the canvas content renderer state.
         m_renderer->save();
@@ -3237,6 +3320,7 @@ EMSCRIPTEN_BINDINGS(RiveWASM_WebGL2)
         .function("resize", &WebGL2Renderer::resize)
         .function("saveClipRect", &WebGL2Renderer::saveClipRect)
         .function("setInkbleed", &WebGL2Renderer::setInkbleed)
+        .function("setMsaaSampleCount", &WebGL2Renderer::setMsaaSampleCount)
 #if defined(RIVE_CANVAS) && defined(RIVE_ORE)
         .function("attachSession", &WebGL2Renderer::attachSession, allow_raw_pointers())
         .function("detachSession", &WebGL2Renderer::detachSession)

@@ -159,6 +159,7 @@ Module["onRuntimeInitialized"] = function () {
       releaseGLTexture(this._externalTextureGLId);
       (this._externalImageTextureGLIds || []).forEach(releaseGLTexture);
       this._externalTextureGLId = this._externalImageTextureGLIds = null;
+      this._hasTargetTexture = false;
       nativeDelete.call(this);
       GL.deleteContext(this._handle);
       this._handle = this._canvas = this._width = this._height = this._gl = null;
@@ -467,7 +468,7 @@ Module["onRuntimeInitialized"] = function () {
 
   function beginFrame(renderer) {
     GL.makeContextCurrent(renderer._handle);
-    if (!renderer._externalTextureGLId) {
+    if (!renderer._hasTargetTexture) {
       riveSyncRendererSize(renderer);
     }
   }
@@ -484,9 +485,10 @@ Module["onRuntimeInitialized"] = function () {
     cppBeginOverlayFrame.call(this);
   };
 
-  // Give the texture an Emscripten GL id for C++.
-  function registerGLTexture(webglTexture) {
-    var id = GL.getNewId(GL.textures);
+  // Give the texture an Emscripten GL id for C++, reusing `id` if given. New
+  // ids are never recycled, so each one grows GL.textures.
+  function registerGLTexture(webglTexture, id) {
+    id = id || GL.getNewId(GL.textures);
     GL.textures[id] = webglTexture;
     return id;
   }
@@ -502,8 +504,10 @@ Module["onRuntimeInitialized"] = function () {
 
   Module["WebGL2Renderer"]["prototype"]["setTargetTexture"] = function (webglTexture, width, height) {
     GL.makeContextCurrent(this._handle);
-    releaseGLTexture(this._externalTextureGLId);
-    this._externalTextureGLId = registerGLTexture(webglTexture);
+    // C++ re-attaches the target on every call, even when the id is unchanged.
+    this._externalTextureGLId =
+      registerGLTexture(webglTexture, this._externalTextureGLId);
+    this._hasTargetTexture = true;
     cppSetTargetTexture.call(this, this._externalTextureGLId, width, height);
   };
 
@@ -511,7 +515,7 @@ Module["onRuntimeInitialized"] = function () {
     GL.makeContextCurrent(this._handle);
     cppClearTargetTexture.call(this);
     releaseGLTexture(this._externalTextureGLId);
-    this._externalTextureGLId = null;
+    this._hasTargetTexture = false;
   };
 
   const cppMakeImageFromGLTexture =

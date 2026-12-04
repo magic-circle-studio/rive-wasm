@@ -364,6 +364,24 @@ export declare class RendererWrapper {
    */
   clearTargetTexture(): void;
   /**
+   * Set the depth-stencil sample count (4 until set) that later frames use
+   * without pixel local storage or atomics, and return the resolved count.
+   * With either, returns `0` and changes nothing. Values <= 1 select
+   * single-sample; larger ones round up to a count both `RGBA8` and
+   * `DEPTH24_STENCIL8` renderbuffers support (clamped to `GL_MAX_SAMPLES`),
+   * else down to the largest.
+   *
+   * Frames into an antialiased canvas keep its sample count, inkbleed frames
+   * ignore this, and single-sample frames on a canvas without 24-bit depth and
+   * 8-bit stencil keep using the offscreen 4x MSAA target (nested cached
+   * artboard canvas passes still use the resolved count). Changing the
+   * resolved count resets `drawPipelineWarmup()` so the new count can be
+   * warmed (call `linkDrawPrograms()` again if moving up from single-sample).
+   *
+   * (WebGL2 only) Absent on an offscreen renderer and in non-WebGL2 builds.
+   */
+  setMsaaSampleCount?(count: number): number;
+  /**
    * Create a RenderImage from an external WebGLTexture for zero-copy
    * texture sharing. The returned image can be set on a data binding
    * image property via ViewModelInstanceAssetImage.value().

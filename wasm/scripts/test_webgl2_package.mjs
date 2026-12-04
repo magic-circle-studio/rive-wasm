@@ -321,6 +321,7 @@ const testPage = String.raw`<!doctype html>
           const linked = new Map();
           const usedPrograms = [];
           const blitRects = [];
+          const rbAllocs = [];
           let activeProgram = null;
           function wrap(name, fn) {
             const original = gl[name].bind(gl);
@@ -357,13 +358,22 @@ const testPage = String.raw`<!doctype html>
           wrap("blitFramebuffer", (original, ...args) => {
             blitRects.push(args.slice(0, 4)); return original(...args);
           });
+          wrap("renderbufferStorageMultisample", (original, target, samples, format, width, height) => {
+            rbAllocs.push({ samples, format, width, height });
+            return original(target, samples, format, width, height);
+          });
+          // Single-sample storage records 0 samples.
+          wrap("renderbufferStorage", (original, target, format, width, height) => {
+            rbAllocs.push({ samples: 0, format, width, height });
+            return original(target, format, width, height);
+          });
           const renderer = rive.makeRenderer(canvas);
           assert(renderer, "Drawing test renderer creation failed.");
           assert(linked.size === 2, "Expected only the color ramp and tessellation programs at creation.");
           const target = makeTexture(gl, 256, 256);
           renderer.setTargetTexture(target, 256, 256);
           const handle = {
-            renderer, usedPrograms, blitRects,
+            renderer, gl, target, usedPrograms, blitRects, rbAllocs,
             get links() { return linked.size; },
             completeLinks() { linksComplete = true; },
             seed() {
@@ -375,10 +385,10 @@ const testPage = String.raw`<!doctype html>
               gl.clearColor(0.1, 0.4, 0.7, 1); gl.clear(gl.COLOR_BUFFER_BIT);
               gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.deleteFramebuffer(fb);
             },
-            pixels() {
+            pixels(texture = target) {
               renderer.bindContext(); renderer.unbindGLInternalResources();
               assert(gl.getError() === gl.NO_ERROR, "Rive left a WebGL error.");
-              return readTexturePixels(gl, target, 256, 256);
+              return readTexturePixels(gl, texture, 256, 256);
             },
             // Draws under one clip rect, as the game draws an atlas slot: the
             // whole target, or a box the scene is fit into.
@@ -546,21 +556,208 @@ const testPage = String.raw`<!doctype html>
         // Compatible plain/material paths share a batch whose features are ORed.
         assert(usedPaths().length > 0 && usedPaths().every(hasMaterial),
           "Compatible plain and material paths did not share the material program.");
+        probe.blitRects.length = 0;
         probe.draw(normal);
         assert(!usedPaths().some(hasMaterial) && countDifferentPixels(plainPixels, probe.pixels()) === 0,
           "A plain path retained the material program.");
+        assert(!probe.blitRects.some(([x0, , x1]) => x1 - x0 === 2048),
+          "Non-Intel renderer performed a tessellation copy blit: " + JSON.stringify(probe.blitRects));
         report.passed.push("opt-in material programs and mixed-path batching");
+
+        // setMsaaSampleCount() on the depth-stencil fallback path.
+        {
+          const gl = probe.gl;
+          const maxSamples = gl.getParameter(gl.MAX_SAMPLES);
+          const colorSamples = Array.from(gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA8, gl.SAMPLES));
+          const dsSamples = new Set(gl.getInternalformatParameter(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, gl.SAMPLES));
+          const common = colorSamples.filter((s) => s > 1 && s <= maxSamples && dsSamples.has(s)).sort((a, b) => a - b);
+          assert(common.length > 0, "WebGL2 context reported no shared MSAA sample counts.");
+          const resolveExpected = (req) => req <= 1 ? 1 : (common.find((s) => s >= req) ?? common[common.length - 1]);
+          const allocated = (samples, format) => probe.rbAllocs.some((a) =>
+            a.samples === samples && a.format === format && a.width === 256 && a.height === 256);
+          const allocatedSamples = (samples) =>
+            allocated(samples, gl.RGBA8) && allocated(samples, gl.DEPTH24_STENCIL8);
+          assert(allocatedSamples(4), "The default MSAA target is not 4x: " + JSON.stringify(probe.rbAllocs));
+          // Re-selecting the current count must not reset drawPipelineWarmup().
+          assert(probe.renderer.setMsaaSampleCount(4) === resolveExpected(4),
+            "setMsaaSampleCount(4) returned an unexpected count.");
+          if (resolveExpected(4) === 4) {
+            assert(probe.drawPipelineWarmup() === 0,
+              "Unchanged setMsaaSampleCount(4) reset drawPipelineWarmup().");
+          }
+          for (const requested of [2, 99, 0, 1]) {
+            const actual = probe.renderer.setMsaaSampleCount(requested);
+            assert(actual === resolveExpected(requested),
+              "setMsaaSampleCount(" + requested + ") returned " + actual +
+              ", expected " + resolveExpected(requested) + ".");
+          }
+          probe.rbAllocs.length = 0;
+          probe.seed();
+          probe.draw(normal);
+          assert(allocated(0, gl.DEPTH24_STENCIL8) && probe.rbAllocs.every((a) => a.samples === 0),
+            "1x did not switch to single-sample depth-stencil: " + JSON.stringify(probe.rbAllocs));
+          // The path's edges fall on pixel boundaries, so 1x matches 4x.
+          assert(countDifferentPixels(plainPixels, probe.pixels()) === 0, "The 1x frame differs from 4x.");
+          probe.rbAllocs.length = 0;
+          const restored = probe.renderer.setMsaaSampleCount(4);
+          assert(restored === resolveExpected(4),
+            "setMsaaSampleCount(4) returned " + restored + ", expected " + resolveExpected(4) + ".");
+          probe.draw(imageQuad, { overlay: true, box: [0, 0, 64, 64] });
+          assert(countDifferentPixels(compositePixels, probe.pixels()) === 0,
+            "The first " + restored + "x overlay frame did not preserve the 1x frame.");
+          assert(allocatedSamples(restored),
+            "Returning to " + restored + "x did not reallocate: " + JSON.stringify(probe.rbAllocs));
+          // Changing the resolved count must reset drawPipelineWarmup().
+          assert(probe.drawPipelineWarmup() === pipelineWarmupCount - 1,
+            "Changing MSAA sample count did not reset drawPipelineWarmup().");
+          report.passed.push("configurable MSAA sample count");
+        }
+
+        // A same-size swap keeps the native render target and the GL slot, so
+        // it must re-attach the new texture under the same id.
+        const swapped = makeTexture(probe.gl, 256, 256);
+        probe.draw(normal);
+        probe.renderer.setTargetTexture(swapped, 256, 256);
+        probe.draw(imageQuad);
+        assert(countDifferentPixels(quadPixels, probe.pixels(swapped)) === 0 &&
+          countDifferentPixels(plainPixels, probe.pixels()) === 0,
+          "Drawing did not follow a swapped target texture.");
+        probe.renderer.setTargetTexture(probe.target, 256, 256);
+        probe.gl.deleteTexture(swapped);
+        report.passed.push("swapped target textures");
+
+        // Context loss must not clobber m_fallbackMsaaSampleCount to 1, and
+        // coherent pixel local storage makes setMsaaSampleCount() a no-op.
+        {
+          const lostCanvas = document.createElement("canvas");
+          lostCanvas.width = lostCanvas.height = 4;
+          const lostGl = lostCanvas.getContext("webgl2");
+          const origExt = lostGl.getExtension.bind(lostGl);
+          lostGl.getExtension = (name) => name === "WEBGL_shader_pixel_local_storage" ? null : origExt(name);
+          const lostRenderer = rive.makeRenderer(lostCanvas);
+          origExt("WEBGL_lose_context")?.loseContext();
+          assert(lostGl.isContextLost(), "WEBGL_lose_context did not lose the context.");
+          assert(lostRenderer.setMsaaSampleCount(2) === 4,
+            "setMsaaSampleCount(2) changed sample count on a lost context.");
+          lostRenderer.delete();
+        }
+        {
+          const canvas = document.createElement("canvas");
+          const gl = canvas.getContext("webgl2");
+          const pls = gl.getExtension("WEBGL_shader_pixel_local_storage");
+          // Rive accepts only the draft extension's 5-argument version.
+          report.coherentPixelLocalStorage = !!pls?.isCoherent() &&
+            pls.framebufferTexturePixelLocalStorageWEBGL.length === 5;
+          if (report.coherentPixelLocalStorage) {
+            const renderer = rive.makeRenderer(canvas);
+            assert(renderer.setMsaaSampleCount(2) === 0,
+              "setMsaaSampleCount() did not return 0 with pixel local storage.");
+            renderer.delete();
+            report.passed.push("setMsaaSampleCount no-op under coherent PLS");
+          }
+          gl.getExtension("WEBGL_lose_context")?.loseContext();
+        }
 
         // File images keep textures from their last draw context, so release
         // the fixtures before deleting the contexts.
         for (const board of boards) board.delete();
         for (const file of files) file.unref();
         for (const target of targets) target.destroy();
-        return report;
+        return { report, plainPixels };
       }
 
-      // A texture-backed image owns its texture, and teardown drops the
-      // loader's references to external textures so they can be collected.
+      // Fresh Emscripten module so GL.stringCache doesn't reuse SwiftShader's
+      // UNMASKED_RENDERER_WEBGL string. Verifies the Intel D3D11 tessellation
+      // blit-to-SRV path, matching the default renderer's pixels, under
+      // depth-stencil and, when the browser exposes it, coherent PLS.
+      async function testIntelD3D11TessellationBlit(createRive, locateFile, plainPixels, testPls) {
+        const intelRive = await createRive({ locateFile });
+        const file = await intelRive.load(pathFixture());
+        assert(file, "Intel blit fixture failed to load.");
+        const board = file.defaultArtboard();
+        board.advance(0);
+        const run = (hidePls) => {
+          const canvas = document.createElement("canvas");
+          canvas.width = canvas.height = 256;
+          const gl = canvas.getContext("webgl2", {
+            alpha: true, depth: true, stencil: true, antialias: false,
+            premultipliedAlpha: true, preserveDrawingBuffer: true,
+          });
+          assert(gl, "Intel blit test has no WebGL2 context.");
+          const origExt = gl.getExtension.bind(gl);
+          const origParam = gl.getParameter.bind(gl);
+          const origBlit = gl.blitFramebuffer.bind(gl);
+          const blits = [];
+          gl.getExtension = (name) => {
+            if (hidePls && name === "WEBGL_shader_pixel_local_storage") return null;
+            if (name === "WEBGL_debug_renderer_info") {
+              return origExt(name) ?? { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 };
+            }
+            return origExt(name);
+          };
+          gl.getParameter = (pname) => pname === 0x9246
+            ? "ANGLE (Intel, Intel(R) UHD Graphics (0x00009A78) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+            : origParam(pname);
+          gl.blitFramebuffer = (...args) => {
+            const destination = gl.getFramebufferAttachmentParameter(gl.DRAW_FRAMEBUFFER,
+              gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+            blits.push(Object.assign(args, { destination }));
+            return origBlit(...args);
+          };
+          const renderer = intelRive.makeRenderer(canvas);
+          const target = makeTexture(gl, 256, 256);
+          renderer.setTargetTexture(target, 256, 256);
+          for (let frame = 0; frame < 2; frame++) {
+            blits.length = 0;
+            renderer.bindContext();
+            renderer.invalidateGLState();
+            renderer.clear();
+            renderer.save();
+            renderer.saveClipRect(0, 0, 256, 256);
+            board.draw(renderer);
+            renderer.restoreClipRect();
+            renderer.restore();
+            renderer.flush();
+            // What path draws sampled: flush() never rebinds
+            // TESS_VERTEX_TEXTURE_IDX (6) after the tessellation pass.
+            const activeTexture = gl.getParameter(gl.ACTIVE_TEXTURE);
+            gl.activeTexture(gl.TEXTURE0 + 6);
+            const sampledTessTexture = gl.getParameter(gl.TEXTURE_BINDING_2D);
+            gl.activeTexture(activeTexture);
+            renderer.unbindGLInternalResources();
+            assert(gl.getError() === gl.NO_ERROR,
+              "Intel D3D11 tessellation blit left a WebGL error (hidePls=" + hidePls + ", frame=" + frame + ").");
+            const tessBlits = blits.filter(([sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter]) =>
+              sx0 === 0 && sy0 === 0 && sx1 === 2048 && sy1 > 0 &&
+              dx0 === 0 && dy0 === 0 && dx1 === 2048 && dy1 === sy1 &&
+              mask === gl.COLOR_BUFFER_BIT && filter === gl.NEAREST);
+            assert(tessBlits.length === 1,
+              "Expected 1 Intel D3D11 tessellation blit on frame " + frame +
+              " (hidePls=" + hidePls + "), saw " + JSON.stringify(blits));
+            // Only MSAA resolves into the target; pixel local storage draws in place.
+            assert(blits.some((blit) => blit.destination === target) === hidePls,
+              "Intel D3D11 blit frame " + frame + " drew in the wrong mode (hidePls=" + hidePls + ").");
+            assert(sampledTessTexture && sampledTessTexture === tessBlits[0].destination,
+              "Path draws did not sample the tessellation copy on frame " + frame +
+              " (hidePls=" + hidePls + ").");
+            // The fixture's edges fall on pixel boundaries, so PLS matches 4x.
+            assert(countDifferentPixels(plainPixels, readTexturePixels(gl, target, 256, 256)) === 0,
+              "Intel D3D11 blit frame " + frame + " (hidePls=" + hidePls + ") differed from default renderer.");
+          }
+          renderer.delete();
+          gl.deleteTexture(target);
+          origExt("WEBGL_lose_context")?.loseContext();
+        };
+        run(true);
+        if (testPls) run(false);
+        board.delete();
+        file.unref();
+        intelRive.cleanup?.();
+      }
+
+      // A texture-backed image owns its texture, setTargetTexture() reuses one
+      // Emscripten GL.textures slot across swaps and clearTargetTexture(), and
+      // teardown drops external texture references so they can be collected.
       async function testTextureTeardown(rive) {
         const textures = (() => {
           const canvas = document.createElement("canvas");
@@ -568,11 +765,28 @@ const testPage = String.raw`<!doctype html>
           const renderer = rive.makeRenderer(canvas);
           const gl = canvas.getContext("webgl2");
           const cleared = makeTexture(gl, 4, 4);
+          const replaced = makeTexture(gl, 4, 4);
           const target = makeTexture(gl, 4, 4);
           const source = makeTexture(gl, 2, 2);
+          const intProps = () => Object.fromEntries(
+            Object.entries(renderer).filter(([, value]) => Number.isInteger(value))
+          );
+          const before = intProps();
           renderer.setTargetTexture(cleared, 4, 4);
+          const changedKeys = Object.keys(intProps()).filter((key) => renderer[key] !== before[key]);
+          assert(changedKeys.length === 1 && renderer[changedKeys[0]] > 0,
+            "Could not identify setTargetTexture() GL slot property: " + JSON.stringify(changedKeys));
+          const slotKey = changedKeys[0];
+          const slotId = renderer[slotKey];
           renderer.clearTargetTexture();
+          renderer.setTargetTexture(replaced, 4, 4);
+          assert(renderer[slotKey] === slotId,
+            "setTargetTexture() after clearTargetTexture() allocated a new GL slot: " +
+            slotId + " -> " + renderer[slotKey]);
           renderer.setTargetTexture(target, 4, 4);
+          assert(renderer[slotKey] === slotId,
+            "Repeated setTargetTexture() allocated a new GL slot: " +
+            slotId + " -> " + renderer[slotKey]);
           renderer.clear();
           renderer.flush();
           const image = renderer.makeImageFromGLTexture(source, 2, 2);
@@ -580,7 +794,7 @@ const testPage = String.raw`<!doctype html>
           image.unref();
           assert(!gl.isTexture(source), "Releasing a texture-backed image kept its texture.");
           renderer.delete();
-          return [cleared, target, source].map((texture) => new WeakRef(texture));
+          return [cleared, replaced, target, source].map((texture) => new WeakRef(texture));
         })();
         await new Promise((resolve) => setTimeout(resolve, 0));
         gc();
@@ -593,20 +807,27 @@ const testPage = String.raw`<!doctype html>
         assert(["apply_gold_material", "apply_rainbow_material"].every((name) =>
           surfaceMaterialShaderSource.includes(name)), "The packaged material shader lacks Gold or Rainbow.");
         const { default: createRive } = await import(packageRoot + "webgl2_advanced.mjs");
-        const rive = await createRive({
-          locateFile: () => packageRoot + new URLSearchParams(location.search).get("wasm"),
-        });
+        const locateFile = () => packageRoot + new URLSearchParams(location.search).get("wasm");
+        const rive = await createRive({ locateFile });
         const sourceCanvas = new OffscreenCanvas(32, 32);
         const sourceContext = sourceCanvas.getContext("2d");
         sourceContext.fillStyle = "#e0308080";
         sourceContext.fillRect(0, 0, 32, 32);
         const png = new Uint8Array(await (await sourceCanvas.convertToBlob()).arrayBuffer());
         await testDecode(rive, png);
-        const report = await testDrawing(rive, png);
+        const { report, plainPixels } = await testDrawing(rive, png);
         await testTextureTeardown(rive);
-        report.passed.unshift("image decoding");
-        report.passed.push("texture-backed images and teardown");
         rive.cleanup?.();
+        await testIntelD3D11TessellationBlit(
+          createRive, locateFile, plainPixels, report.coherentPixelLocalStorage
+        );
+        report.passed.unshift("image decoding");
+        report.passed.push(
+          "texture-backed images and teardown",
+          report.coherentPixelLocalStorage
+            ? "Intel D3D11 tessellation blit (MSAA + PLS)"
+            : "Intel D3D11 tessellation blit (MSAA only)",
+        );
         finish({ ok: true, ...report });
       }
 
