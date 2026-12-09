@@ -355,6 +355,63 @@ do
                     -- After webgl2_renderer.js, whose makeRenderer it wraps.
                     '--pre-js ' .. path.getabsolute('./js/replay_worker.js'),
                 })
+            else
+                -- Command-buffer batching is scoped to single-threaded standalone
+                -- WebGL2 builds (avoids per-pthread static buffer overhead and
+                -- keeps rive_threads.wasm unchanged).
+                defines({ 'RIVE_GL_CMD_BUFFER' })
+                linkoptions({
+                    '--js-library ' .. path.getabsolute('./js/gl_cmd_buffer_lib.js'),
+                    '-Wl,--fatal-warnings',
+                })
+                -- Route every symbol declared in gl_cmd_ops.def through gl_cmd_buffer.cpp.
+                -- Strictly consume the entire file (no unparsed declarations allowed);
+                -- verify_fallback_abi.py audits every import of the linked wasm.
+                local opsFile = assert(io.open(path.getabsolute('./src/gl_cmd_ops.def'), 'r'))
+                local opsSource = opsFile:read('*a'):gsub('//[^\n]*', '')
+                opsFile:close()
+                local wrapCount = 0
+                local pos = 1
+                while pos <= #opsSource do
+                    local nextPos = opsSource:match('^%s*()', pos)
+                    if nextPos > #opsSource then
+                        break
+                    end
+                    pos = nextPos
+                    local sym, after
+                    sym, after = opsSource:match('^GL_CMD_OP%(%s*[A-Z0-9_]+%s*,%s*([A-Za-z0-9_]+)%s*,%s*[A-Za-z0-9_]+%s*,%s*%([^()]*%)%s*,%s*%([^()]*%)%s*,%s*"[^"]*"%s*%)()', pos)
+                    if sym then
+                        linkoptions({ '-Wl,--wrap=' .. sym })
+                        wrapCount = wrapCount + 1
+                        pos = after
+                    else
+                        sym, after = opsSource:match('^GL_CMD_CUSTOM_OP%(%s*[A-Z0-9_]+%s*,%s*([A-Za-z0-9_]+)%s*,%s*[01]%s*,%s*"[^"]*"%s*%)()', pos)
+                        if sym then
+                            linkoptions({ '-Wl,--wrap=' .. sym })
+                            wrapCount = wrapCount + 1
+                            pos = after
+                        else
+                            sym, after = opsSource:match('^GL_CMD_DIRECT_WRAP%(%s*([A-Za-z0-9_]+)%s*%)()', pos)
+                            if sym then
+                                linkoptions({ '-Wl,--wrap=' .. sym })
+                                wrapCount = wrapCount + 1
+                                pos = after
+                            else
+                                sym, after = opsSource:match('^GL_CMD_EM_JS_BARRIER%(%s*([A-Za-z0-9_]+)%s*%)()', pos)
+                                if sym then
+                                    linkoptions({ '-Wl,--wrap=' .. sym })
+                                    wrapCount = wrapCount + 1
+                                    pos = after
+                                else
+                                    _, after = opsSource:match('^GL_CMD_JS_DRAIN%(%s*([A-Za-z0-9_]+)%s*%)()', pos)
+                                    assert(after, 'gl_cmd_ops.def: unparsed declaration near: ' .. opsSource:sub(pos, pos + 100))
+                                    pos = after
+                                end
+                            end
+                        end
+                    end
+                end
+                assert(wrapCount > 0, 'Parsed 0 wrapped GL symbols from src/gl_cmd_ops.def')
             end
             finalizeGlue('webgl2_advanced.mjs')
             targetname('webgl2_advanced')
