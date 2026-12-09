@@ -62,6 +62,20 @@ async function startServer(rootDirectory) {
         setTimeout(() => response.writeHead(204).end(), 16);
         return;
       }
+      if (url.pathname === "/keepalive") {
+        // Holds --dump-dom's virtual-time idle detector open while V8 compiles
+        // WASM off the main thread; aborted as soon as instantiation settles so
+        // later setTimeout() checks are not paused.
+        response.writeHead(200, { "Content-Type": "text/plain" });
+        response.flushHeaders();
+        const timer = setTimeout(() => response.end(), 15000);
+        timer.unref();
+        request.on("close", () => {
+          clearTimeout(timer);
+          response.end();
+        });
+        return;
+      }
       const relativePath = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
       const path = resolve(rootDirectory, relativePath);
       if (path !== rootDirectory && !path.startsWith(`${rootDirectory}/`)) {
@@ -106,6 +120,19 @@ const testPage = String.raw`<!doctype html>
       }
       function finish(payload) {
         result.textContent = ${JSON.stringify(resultMarker)} + JSON.stringify(payload);
+      }
+
+      // Holds --dump-dom's virtual-time idle detector open while off-thread
+      // work (WASM compilation, image decode, PNG encode) settles, without
+      // keeping a fetch open across setTimeout() or rAF checks.
+      async function holdWhile(promise) {
+        const ac = new AbortController();
+        fetch("/keepalive", { signal: ac.signal }).catch(() => {});
+        try {
+          return await promise;
+        } finally {
+          ac.abort();
+        }
       }
 
       function assert(condition, message) {
@@ -671,7 +698,7 @@ const testPage = String.raw`<!doctype html>
       // blit-to-SRV path, matching the default renderer's pixels, under
       // depth-stencil and, when the browser exposes it, coherent PLS.
       async function testIntelD3D11TessellationBlit(createRive, locateFile, plainPixels, testPls) {
-        const intelRive = await createRive({ locateFile });
+        const intelRive = await holdWhile(createRive({ locateFile }));
         const file = await intelRive.load(pathFixture());
         assert(file, "Intel blit fixture failed to load.");
         const board = file.defaultArtboard();
@@ -801,6 +828,368 @@ const testPage = String.raw`<!doctype html>
         assert(textures.every((texture) => !texture.deref()), "Renderer teardown retained an external texture.");
       }
 
+      // Verifies that batched GL commands execute in strict order across
+      // multi-clip vector draws, image/mesh draws, target-texture swaps, raw
+      // Pixi-style gl.* interleaving, mid-frame overflow, and alternating
+      // WebGL2 contexts while keeping WASM->JS import crossings minimal and
+      // leaving the command buffer empty after every WebGL2Renderer call.
+      async function testCommandBuffer(cmdRive, wasmCounter, plainPixels, png, hasCoherentPls) {
+        const loadBoard = async (options) => {
+          const file = await cmdRive.load(pathFixture(options));
+          await holdWhile(
+            Promise.all(Array.from(cmdRive.images?.values() ?? [], (img) => img.decodePromise))
+          );
+          const board = file.defaultArtboard();
+          board.advance(0);
+          return { file, board };
+        };
+        const vectorFixture = await loadBoard();
+        const imageFixture = await loadBoard({ imagePNG: png });
+        const meshFixture = await loadBoard({ meshPNG: png });
+        let imageFixturesReleased = false;
+        const releaseImageFixtures = () => {
+          if (imageFixturesReleased) return;
+          imageFixturesReleased = true;
+          imageFixture.board.delete();
+          imageFixture.file.unref();
+          meshFixture.board.delete();
+          meshFixture.file.unref();
+        };
+
+        const countExactByteDiffs = (a, b) => {
+          let diffs = 0;
+          for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diffs++;
+          return diffs;
+        };
+
+        const seedTexture = (gl, tex, r, g, b, a) => {
+          const fb = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+          gl.disable(gl.SCISSOR_TEST);
+          gl.colorMask(true, true, true, true);
+          gl.clearColor(r, g, b, a);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.deleteFramebuffer(fb);
+          return readTexturePixels(gl, tex, 256, 256);
+        };
+
+        // Rule 2 check: wrap every WebGL2Renderer.prototype method so any
+        // method that returns to JS with queued GL commands fails immediately.
+        const proto = cmdRive.WebGL2Renderer.prototype;
+        const savedProto = [];
+        for (const key of Object.getOwnPropertyNames(proto)) {
+          if (key === "constructor") continue;
+          const desc = Object.getOwnPropertyDescriptor(proto, key);
+          if (!desc || typeof desc.value !== "function" || !desc.writable) continue;
+          const orig = desc.value;
+          savedProto.push([key, orig]);
+          proto[key] = function (...args) {
+            const ret = orig.apply(this, args);
+            const pending = cmdRive._glCommandBufferPendingWords();
+            assert(pending === 0,
+              "WebGL2Renderer." + key + "() returned to JS with " + pending + " queued GL command words.");
+            return ret;
+          };
+        }
+
+        const makeTargetCtx = (hidePls) => {
+          const canvas = document.createElement("canvas");
+          canvas.width = canvas.height = 256;
+          const gl = canvas.getContext("webgl2", {
+            alpha: true, antialias: false, depth: true, stencil: true,
+          });
+          const origGetExt = gl.getExtension.bind(gl);
+          if (hidePls) {
+            gl.getExtension = (name) =>
+              name === "WEBGL_shader_pixel_local_storage" ? null : origGetExt(name);
+          }
+          const renderer = cmdRive.makeRenderer(canvas);
+          assert(cmdRive._glCommandBufferPendingWords() === 0,
+            "makeRenderer() returned with queued GL command words.");
+          const target = makeTexture(gl, 256, 256);
+          const swapTarget = makeTexture(gl, 256, 256);
+          renderer.setTargetTexture(target, 256, 256);
+          return { gl, origGetExt, renderer, target, swapTarget };
+        };
+
+        const disposeCtx = (ctx) => {
+          ctx.renderer.delete();
+          ctx.gl.deleteTexture(ctx.target);
+          ctx.gl.deleteTexture(ctx.swapTarget);
+          ctx.origGetExt("WEBGL_lose_context")?.loseContext();
+        };
+
+        const drawScene = (ctx, scene, countCopies, { clipSize = 256, matrix = null, swapTo = null } = {}) => {
+          ctx.renderer.bindContext();
+          if (swapTo) ctx.renderer.setTargetTexture(swapTo, 256, 256);
+          ctx.renderer.invalidateGLState();
+          ctx.renderer.clear();
+          for (let k = 0; k < countCopies; k++) {
+            ctx.renderer.save();
+            ctx.renderer.saveClipRect(0, 0, clipSize, clipSize);
+            if (matrix) ctx.renderer.transform(matrix);
+            scene.draw(ctx.renderer);
+            ctx.renderer.restoreClipRect();
+            ctx.renderer.restore();
+          }
+          ctx.renderer.flush();
+          ctx.renderer.unbindGLInternalResources();
+          assert(ctx.gl.getError() === ctx.gl.NO_ERROR, "Command buffer left a WebGL error.");
+        };
+
+        const assertBatched = (label, crossings, maxTotal = 16) => {
+          assert(crossings.flushes >= 1,
+            "Expected rive_gl_flush_cmd_buf in " + label + ": " + JSON.stringify(crossings.counts));
+          assert(crossings.total <= maxTotal,
+            "Expected <= " + maxTotal + " steady-state " + label + " crossings, got " +
+            crossings.total + ": " + JSON.stringify(crossings.counts));
+        };
+
+        const assertExactPixels = (ctx, expected, message, texture = ctx.target) => assert(
+          countExactByteDiffs(expected, readTexturePixels(ctx.gl, texture, 256, 256)) === 0,
+          message);
+
+        try {
+          // 1. Two independent WebGL2 contexts alternating draws verify JS
+          //    context switching flushes queued commands onto the right context.
+          const ctxA = makeTargetCtx(false);
+          const ctxB = makeTargetCtx(false);
+          drawScene(ctxA, vectorFixture.board, 25);
+          drawScene(ctxB, vectorFixture.board, 1);
+
+          // 2. Steady-state crossings must stay constant as draw count grows
+          //    from 1 -> 25 clipped artboard draws, and stay small under image,
+          //    mesh, and target-texture swaps.
+          const modeLabel = hasCoherentPls ? "PLS" : "default (MSAA)";
+          const oneDraw = wasmCounter.measure(() => drawScene(ctxA, vectorFixture.board, 1));
+          const manyDraws = wasmCounter.measure(() => drawScene(ctxA, vectorFixture.board, 25));
+          assertBatched(modeLabel + " (1 draw)", oneDraw);
+          assertBatched(modeLabel + " (25 draws)", manyDraws);
+          assert(manyDraws.total === oneDraw.total,
+            modeLabel + " crossings scaled with draw count: 1 draw=" + oneDraw.total +
+            " vs 25 draws=" + manyDraws.total + " (" + JSON.stringify(manyDraws.counts) + ")");
+
+          // Warm image and mesh textures, programs, and instance buffers at the
+          // measured draw count (10 copies), then seed both textures with distinct
+          // colors so each swap proves the intended target changed while the
+          // other remained untouched.
+          drawScene(ctxA, imageFixture.board, 10, { swapTo: ctxA.swapTarget });
+          drawScene(ctxA, meshFixture.board, 10, { swapTo: ctxA.target });
+          const seedTargetA = seedTexture(ctxA.gl, ctxA.target, 0.1, 0.2, 0.3, 1);
+          const seedSwapA = seedTexture(ctxA.gl, ctxA.swapTarget, 0.3, 0.1, 0.2, 1);
+          const imageAndSwap = wasmCounter.measure(() => {
+            drawScene(ctxA, imageFixture.board, 10, { swapTo: ctxA.swapTarget });
+          });
+          assertBatched(modeLabel + " (10 image draws + target swap)", imageAndSwap);
+          const batchedImagePixels = readTexturePixels(ctxA.gl, ctxA.swapTarget, 256, 256);
+          assert(countOpaquePixels(batchedImagePixels) > 0,
+            modeLabel + " image swap draw produced no visible fixture coverage.");
+          assert(countExactByteDiffs(seedSwapA, batchedImagePixels) > 0,
+            modeLabel + " image swap draw did not update swapTarget.");
+          assert(countExactByteDiffs(seedTargetA, readTexturePixels(ctxA.gl, ctxA.target, 256, 256)) === 0,
+            modeLabel + " image swap draw modified the unselected target texture.");
+          seedTexture(ctxA.gl, ctxA.swapTarget, 0.3, 0.1, 0.2, 1);
+          cmdRive._setGLCommandBufferImmediateFlush(true);
+          try {
+            drawScene(ctxA, imageFixture.board, 10, { swapTo: ctxA.swapTarget });
+          } finally {
+            cmdRive._setGLCommandBufferImmediateFlush(false);
+          }
+          assert(countExactByteDiffs(batchedImagePixels, readTexturePixels(ctxA.gl, ctxA.swapTarget, 256, 256)) === 0,
+            modeLabel + " batched image draw differed from immediate-flush parity.");
+
+          const seedSwapBeforeMesh = seedTexture(ctxA.gl, ctxA.swapTarget, 0.2, 0.4, 0.1, 1);
+          const meshAndSwap = wasmCounter.measure(() => {
+            drawScene(ctxA, meshFixture.board, 10, { swapTo: ctxA.target });
+          });
+          assertBatched(modeLabel + " (10 mesh draws + target swap)", meshAndSwap);
+          const batchedMeshPixels = readTexturePixels(ctxA.gl, ctxA.target, 256, 256);
+          assert(countOpaquePixels(batchedMeshPixels) > 0,
+            modeLabel + " mesh swap draw produced no visible fixture coverage.");
+          assert(countExactByteDiffs(seedTargetA, batchedMeshPixels) > 0,
+            modeLabel + " mesh swap draw did not update target.");
+          assert(countExactByteDiffs(seedSwapBeforeMesh, readTexturePixels(ctxA.gl, ctxA.swapTarget, 256, 256)) === 0,
+            modeLabel + " mesh swap draw modified the unselected swapTarget texture.");
+          seedTexture(ctxA.gl, ctxA.target, 0.1, 0.2, 0.3, 1);
+          cmdRive._setGLCommandBufferImmediateFlush(true);
+          try {
+            drawScene(ctxA, meshFixture.board, 10, { swapTo: ctxA.target });
+          } finally {
+            cmdRive._setGLCommandBufferImmediateFlush(false);
+          }
+          assert(countExactByteDiffs(batchedMeshPixels, readTexturePixels(ctxA.gl, ctxA.target, 256, 256)) === 0,
+            modeLabel + " batched mesh draw differed from immediate-flush parity.");
+
+          // 3. Interleaved dual-context parity, synchronous reentrant WebGL hook
+          //    during replay, and PixiJS-style raw gl.* calls directly after
+          //    flush() and clearTargetTexture(). Capture an immediate-flush
+          //    reference in this GL mode so exact byte checks measure batching
+          //    without confounding PLS vs MSAA resolve rounding.
+          cmdRive._setGLCommandBufferImmediateFlush(true);
+          try {
+            drawScene(ctxA, vectorFixture.board, 1);
+          } finally {
+            cmdRive._setGLCommandBufferImmediateFlush(false);
+          }
+          const modeVectorRef = readTexturePixels(ctxA.gl, ctxA.target, 256, 256);
+          assert(countDifferentPixels(plainPixels, modeVectorRef) === 0,
+            modeLabel + " immediate-flush vector frame diverged from MSAA baseline.");
+
+          drawScene(ctxA, vectorFixture.board, 1);
+          drawScene(ctxB, vectorFixture.board, 1);
+          assertExactPixels(ctxA, modeVectorRef, "Context A pixels differed after dual-context command buffer flush.");
+          assertExactPixels(ctxB, modeVectorRef, "Context B pixels differed after dual-context command buffer flush.");
+
+          // Synchronous reentrant WebGL hook during replay: seed both ctxA and
+          // ctxB with distinct colors first, then while ctxA is mid-replay,
+          // gl.enable() reenters Rive on ctxB (queuing/draining commands)
+          // WITHOUT rebinding ctxA afterward. Both targets must update to
+          // exact expected pixels.
+          assert(countExactByteDiffs(modeVectorRef, seedTexture(ctxA.gl, ctxA.target, 0, 1, 0.5, 1)) > 0,
+            "Failed to seed Context A with distinguishable pixels before reentry test.");
+          assert(countExactByteDiffs(modeVectorRef, seedTexture(ctxB.gl, ctxB.target, 1, 0, 0.5, 1)) > 0,
+            "Failed to seed Context B with distinguishable pixels before reentry test.");
+          let reentered = false;
+          const origEnableA = ctxA.gl.enable.bind(ctxA.gl);
+          ctxA.gl.enable = (cap) => {
+            if (!reentered) {
+              reentered = true;
+              ctxB.renderer.bindContext();
+              ctxB.renderer.invalidateGLState();
+              ctxB.renderer.clear();
+              vectorFixture.board.draw(ctxB.renderer);
+              ctxB.renderer.flush();
+              ctxB.renderer.unbindGLInternalResources();
+              // Deliberately leave ctxB current (no ctxA.renderer.bindContext())
+              // to prove replay restores ctxA before continuing its batch.
+            }
+            return origEnableA(cap);
+          };
+          try {
+            drawScene(ctxA, vectorFixture.board, 1);
+          } finally {
+            ctxA.gl.enable = origEnableA;
+          }
+          assert(reentered, "Reentrant WebGL hook test never triggered during replay.");
+          assertExactPixels(ctxA, modeVectorRef, "Context A pixels corrupted by reentrant WebGL hook during replay.");
+          assertExactPixels(ctxB, modeVectorRef, "Context B pixels did not update during reentrant WebGL hook replay.");
+
+          // Raw gl.* interleaving right after flush() (before unbindGLInternalResources)
+          // and after clearTargetTexture(): verify no buffered Rive commands leak onto Pixi state.
+          ctxA.renderer.bindContext();
+          ctxA.renderer.invalidateGLState();
+          ctxA.renderer.clear();
+          vectorFixture.board.draw(ctxA.renderer);
+          ctxA.renderer.flush();
+          const rawFb = ctxA.gl.createFramebuffer();
+          ctxA.gl.bindFramebuffer(ctxA.gl.FRAMEBUFFER, rawFb);
+          ctxA.gl.framebufferTexture2D(
+            ctxA.gl.FRAMEBUFFER, ctxA.gl.COLOR_ATTACHMENT0, ctxA.gl.TEXTURE_2D, ctxA.swapTarget, 0);
+          ctxA.gl.disable(ctxA.gl.SCISSOR_TEST);
+          ctxA.gl.colorMask(true, true, true, true);
+          ctxA.gl.clearColor(0.2, 0.6, 0.8, 1);
+          ctxA.gl.clear(ctxA.gl.COLOR_BUFFER_BIT);
+          ctxA.gl.bindFramebuffer(ctxA.gl.FRAMEBUFFER, null);
+          ctxA.gl.deleteFramebuffer(rawFb);
+          ctxA.renderer.clearTargetTexture();
+          assert(ctxA.gl.getError() === ctxA.gl.NO_ERROR, "Raw gl.* interleaving left a WebGL error.");
+          const interleavedPx = readTexturePixels(ctxA.gl, ctxA.swapTarget, 256, 256);
+          assert(interleavedPx[0] === 51 && interleavedPx[1] === 153 && interleavedPx[2] === 204 && interleavedPx[3] === 255,
+            "Raw gl.* clear after flush() was corrupted by queued Rive state: " + Array.from(interleavedPx.slice(0, 4)));
+
+          // Release image/mesh fixtures while ctxA (which owns their uploaded GL
+          // textures) is still alive so WebGL2RenderImage::release() frees them.
+          releaseImageFixtures();
+          disposeCtx(ctxA);
+          disposeCtx(ctxB);
+
+          // 4. Exercise MSAA mode (PLS hidden): verify constant crossings,
+          //    mid-frame overflow (>32,768 words) across distinct 16x16 tiles so
+          //    any dropped batch leaves visible missing tiles, and byte-exact
+          //    parity against immediate-flush mode.
+          const ctxMsaa = makeTargetCtx(true);
+          drawScene(ctxMsaa, vectorFixture.board, 25);
+          const msaaOne = wasmCounter.measure(() => drawScene(ctxMsaa, vectorFixture.board, 1));
+          const msaaMany = wasmCounter.measure(() => drawScene(ctxMsaa, vectorFixture.board, 25));
+          assertBatched("MSAA (1 draw)", msaaOne);
+          assertBatched("MSAA (25 draws)", msaaMany);
+          assert(msaaMany.total === msaaOne.total,
+            "MSAA crossings scaled with draw count: 1 draw=" + msaaOne.total +
+            " vs 25 draws=" + msaaMany.total + " (" + JSON.stringify(msaaMany.counts) + ")");
+
+          const drawTiledOverflow = () => {
+            const tileMat = new cmdRive.Mat2D();
+            tileMat.xx = tileMat.yy = 16 / 256;
+            ctxMsaa.renderer.bindContext();
+            ctxMsaa.renderer.invalidateGLState();
+            ctxMsaa.renderer.clear();
+            // 1024 clipped draws across 256 distinct 16x16 tiles (>32,768 words):
+            // each tile sits at a unique clip/transform so consecutive draws cannot
+            // coalesce and any dropped overflow chunk leaves visible missing tiles.
+            for (let k = 0; k < 1024; k++) {
+              const tile = k % 256;
+              const pass = Math.floor(k / 256);
+              const tx = (tile % 16) * 16;
+              const ty = Math.floor(tile / 16) * 16;
+              tileMat.tx = tx + pass;
+              tileMat.ty = ty + pass;
+              ctxMsaa.renderer.save();
+              ctxMsaa.renderer.saveClipRect(tx + pass, ty + pass, tx + 16, ty + 16);
+              ctxMsaa.renderer.transform(tileMat);
+              vectorFixture.board.draw(ctxMsaa.renderer);
+              ctxMsaa.renderer.restoreClipRect();
+              ctxMsaa.renderer.restore();
+            }
+            ctxMsaa.renderer.flush();
+            ctxMsaa.renderer.unbindGLInternalResources();
+            tileMat.delete();
+            assert(ctxMsaa.gl.getError() === ctxMsaa.gl.NO_ERROR,
+              "MSAA tiled overflow left a WebGL error.");
+          };
+          const overflow = wasmCounter.measure(drawTiledOverflow);
+          assert(overflow.flushes > msaaMany.flushes,
+            "Expected mid-frame buffer overflow to trigger extra flushes: overflow=" +
+            overflow.flushes + " vs normal=" + msaaMany.flushes);
+          const overflowBatchedPixels = readTexturePixels(ctxMsaa.gl, ctxMsaa.target, 256, 256);
+          assert(countOpaquePixels(overflowBatchedPixels) > 0, "Tiled overflow drew nothing.");
+          cmdRive._setGLCommandBufferImmediateFlush(true);
+          try {
+            drawTiledOverflow();
+          } finally {
+            cmdRive._setGLCommandBufferImmediateFlush(false);
+          }
+          const overflowUnbatchedPixels = readTexturePixels(ctxMsaa.gl, ctxMsaa.target, 256, 256);
+          assert(countExactByteDiffs(overflowBatchedPixels, overflowUnbatchedPixels) === 0,
+            "MSAA tiled overflow frame pixels differed from immediate-flush reference.");
+
+          drawScene(ctxMsaa, vectorFixture.board, 1);
+          assertExactPixels(ctxMsaa, plainPixels, "MSAA command buffer pixels differed from baseline.");
+          disposeCtx(ctxMsaa);
+
+          return {
+            modeLabel,
+            oneDrawCalls: oneDraw.total,
+            manyDrawsCalls: manyDraws.total,
+            imageAndSwapCalls: imageAndSwap.total,
+            meshAndSwapCalls: meshAndSwap.total,
+            msaaOneDrawCalls: msaaOne.total,
+            msaaManyDrawsCalls: msaaMany.total,
+            flushCalls: msaaMany.flushes,
+            overflowFlushes: overflow.flushes,
+          };
+        } finally {
+          for (const [key, orig] of savedProto) {
+            proto[key] = orig;
+          }
+          cmdRive._setGLCommandBufferImmediateFlush(false);
+          vectorFixture.board.delete();
+          vectorFixture.file.unref();
+          releaseImageFixtures();
+        }
+      }
+
       async function main() {
         const packageRoot = "/node_modules/@magiccircle/rive-webgl2-advanced/";
         const { surfaceMaterialShaderSource } = await import(packageRoot + "surface_material_shader.mjs");
@@ -808,15 +1197,56 @@ const testPage = String.raw`<!doctype html>
           surfaceMaterialShaderSource.includes(name)), "The packaged material shader lacks Gold or Rainbow.");
         const { default: createRive } = await import(packageRoot + "webgl2_advanced.mjs");
         const locateFile = () => packageRoot + new URLSearchParams(location.search).get("wasm");
-        const rive = await createRive({ locateFile });
+        const counts = Object.create(null);
+        const wasmCounter = {
+          enabled: false,
+          // Runs the callback and reports the WASM->JS import calls it made.
+          measure(run) {
+            for (const k of Object.keys(counts)) delete counts[k];
+            this.enabled = true;
+            try { run(); } finally { this.enabled = false; }
+            const snapshot = { ...counts };
+            return {
+              counts: snapshot,
+              total: Object.values(snapshot).reduce((a, b) => a + b, 0),
+              flushes: snapshot.rive_gl_flush_cmd_buf ?? 0,
+            };
+          },
+        };
+        const rive = await createRive({
+          locateFile,
+          instantiateWasm(imports, successCallback) {
+            const wrapped = {};
+            for (const [modName, modObj] of Object.entries(imports || {})) {
+              const copy = {};
+              for (const [key, val] of Object.entries(modObj)) {
+                copy[key] = typeof val === "function"
+                  ? function (...args) {
+                      if (wasmCounter.enabled) counts[key] = (counts[key] || 0) + 1;
+                      return val.apply(this, args);
+                    }
+                  : val;
+              }
+              wrapped[modName] = copy;
+            }
+            holdWhile(WebAssembly.instantiateStreaming(fetch(locateFile()), wrapped))
+              .then(({ instance, module }) => successCallback(instance, module))
+              .catch((error) => finish({ ok: false, error: String(error?.stack ?? error), browserMessages }));
+            return {};
+          },
+        });
         const sourceCanvas = new OffscreenCanvas(32, 32);
         const sourceContext = sourceCanvas.getContext("2d");
         sourceContext.fillStyle = "#e0308080";
         sourceContext.fillRect(0, 0, 32, 32);
-        const png = new Uint8Array(await (await sourceCanvas.convertToBlob()).arrayBuffer());
+        const png = new Uint8Array(await holdWhile((await holdWhile(sourceCanvas.convertToBlob())).arrayBuffer()));
         await testDecode(rive, png);
         const { report, plainPixels } = await testDrawing(rive, png);
         await testTextureTeardown(rive);
+        const cmdBufStats = await testCommandBuffer(
+          rive, wasmCounter, plainPixels, png, report.coherentPixelLocalStorage
+        );
+        report.commandBuffer = cmdBufStats;
         rive.cleanup?.();
         await testIntelD3D11TessellationBlit(
           createRive, locateFile, plainPixels, report.coherentPixelLocalStorage
@@ -827,6 +1257,7 @@ const testPage = String.raw`<!doctype html>
           report.coherentPixelLocalStorage
             ? "Intel D3D11 tessellation blit (MSAA + PLS)"
             : "Intel D3D11 tessellation blit (MSAA only)",
+          "GL command buffer batching and dual-context ordering",
         );
         finish({ ok: true, ...report });
       }

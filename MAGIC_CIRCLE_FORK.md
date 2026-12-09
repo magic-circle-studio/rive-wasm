@@ -150,6 +150,33 @@ Upstream defaults stay as upstream ships them: deferred decoding and inkbleed
   `canvasFrameDescriptor()` helper, follow the resolved sample count, and skip
   inkbleed while a texture target is active.
 
+### Added in 2.54.0-mc.7
+
+- **WebGL2 command-buffer batching across the WASM→JS boundary.**
+  Single-threaded standalone WebGL2 builds route hot scalar `void` GLES3 calls
+  (plus `glInvalidateFramebuffer`, `glDrawBuffers`, `glProvokingVertexANGLE`,
+  and the `WEBGL_shader_pixel_local_storage` draw/clear/attachment calls)
+  through `-Wl,--wrap=` from a single declarative table (`wasm/src/gl_cmd_ops.def`)
+  into a 128 KiB buffer in WASM linear memory (`wasm/src/gl_cmd_buffer.cpp`).
+  `wasm/js/gl_cmd_buffer_lib.js` generates the JS replay switch from the same
+  table at link time, wraps every remaining Emscripten `libwebgl` / `libwebgl2`
+  / `libhtml5_webgl` function with an inline drain preamble so unbatched GL
+  calls flush queued commands in a single WASM→JS crossing, and patches
+  `GL.makeContextCurrent` and `GL.deleteContext` to drain before switching or
+  tearing down contexts while mirroring the active handle into WASM memory (so
+  `emscripten_webgl_get_current_context` runs with zero crossings). The three
+  non-batched GL-touching `EM_JS` functions keep C++ flush barriers, and
+  `ScopedGLContextMakeCurrent` / `beginScreenFrame` / `makeWebGL2Renderer`
+  flush before returning to JS so PixiJS never observes queued GL state.
+  `verify_fallback_abi.py` explicitly classifies every WASM import of both SIMD
+  and fallback binaries so no unguarded GL import can slip past the barrier.
+  Steady-state WASM→JS crossings per renderer cycle drop from ~5,650–22,200/frame
+  down to ~8–13/frame on the measured vector, image, and multi-pet scenes (up to
+  the 128 KiB staging buffer limit; frames that exceed 32,768 queued words emit
+  one additional flush per chunk), eliminating >99.8% of per-import wrapper
+  overhead such as Discord's Activity shim while keeping single-context
+  zero-copy rendering on all platforms.
+
 ## Build
 
 Initialize the source tree, then build only the package Magic Circle ships:

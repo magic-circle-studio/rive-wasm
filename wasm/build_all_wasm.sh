@@ -62,7 +62,11 @@ verify_fallback() {
         echo "       Every browser would get the build without SIMD." >&2
         return 1
     fi
-    python3 ./verify_fallback_abi.py "$pkg/rive.wasm" "$pkg/rive_fallback.wasm"
+    local verify_flags=()
+    if [ "$1" = "webgl2" ]; then
+        verify_flags=(--require-gl-cmd-buffer)
+    fi
+    python3 ./verify_fallback_abi.py "${verify_flags[@]}" "$pkg/rive.wasm" "$pkg/rive_fallback.wasm"
 }
 
 rm -f ../js/npm/canvas_advanced/*.mjs

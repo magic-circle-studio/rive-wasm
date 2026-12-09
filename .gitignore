@@ -67,3 +67,5 @@ node_modules
 /wasm/examples/**/docs
 /wasm/examples/**/dist
 /wasm/examples/**/package-lock.json
+__pycache__/
+*.pyc

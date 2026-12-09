@@ -11,6 +11,7 @@
 #include "rive/renderer/gl/render_target_gl.hpp"
 #include "js_alignment.hpp"
 #include "webgl2_bridge.hpp"
+#include "gl_cmd_buffer.h"
 
 #if defined(RIVE_CANVAS) && defined(RIVE_ORE)
 #include "rive/renderer/cmd/deferred_host.hpp"
@@ -215,6 +216,7 @@ public:
 
     ~ScopedGLContextMakeCurrent()
     {
+        rive_gl_cmd_buf_flush();
         if (m_contextGL != 0 && m_contextGL != m_previousContext)
         {
             emscripten_webgl_make_context_current(m_previousContext);
@@ -905,6 +907,7 @@ public:
         // back the way it found it.
         m_screenFrame = frameDescriptor;
         m_renderContext->beginFrame(std::move(frameDescriptor));
+        rive_gl_cmd_buf_flush();
         // Claim the factory for the length of the frame: anything that draws
         // between here and flush() may need to reach this context.
         WebGL2Factory::Instance()->bindActiveRenderer(this);
@@ -1086,7 +1089,11 @@ public:
         m_textureRenderTarget->setTargetTexture(textureId);
     }
 
-    void clearTargetTexture() { m_textureRenderTarget = nullptr; }
+    void clearTargetTexture()
+    {
+        ScopedGLContextMakeCurrent makeCurrent(m_contextGL);
+        m_textureRenderTarget = nullptr;
+    }
 
     WebGL2RenderImageWrapper* makeImageFromGLTexture(GLuint textureId, int width, int height);
 
@@ -3230,8 +3237,10 @@ bool sessionRecordedThisFrame(WebGL2DeferredSession* session)
 
 WebGL2Renderer* makeWebGL2Renderer(int width, int height)
 {
-    if (auto renderContext = RenderContextGLImpl::MakeContext(
-            {.shaderCompilationMode = ShaderCompilationMode::onlyUbershaders}))
+    auto renderContext = RenderContextGLImpl::MakeContext(
+        {.shaderCompilationMode = ShaderCompilationMode::onlyUbershaders});
+    rive_gl_cmd_buf_flush();
+    if (renderContext)
     {
         return new WebGL2Renderer(std::move(renderContext), width, height);
     }

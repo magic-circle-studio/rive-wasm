@@ -143,26 +143,50 @@ done
 if [[ "$PREMAKE_FLAGS" == *with_rive_scriptnet* ]]; then
     BUNDLE_PATHS+=(js/script_fetch.js)
 fi
-for BUNDLE_PATH in "${BUNDLE_PATHS[@]}"; do
-    for glue in "$OUT_DIR"/*.mjs; do
-        if [[ "$BUNDLE_PATH" -nt $glue ]]; then
-            rm -f "$glue" "${glue%.mjs}.wasm"
-        fi
+if [[ -n "$OUT_DIR" && -d "$OUT_DIR" ]]; then
+    for BUNDLE_PATH in "${BUNDLE_PATHS[@]}"; do
+        for glue in "$OUT_DIR"/*.mjs; do
+            if [[ "$BUNDLE_PATH" -nt $glue ]]; then
+                rm -f "$glue" "${glue%.mjs}.wasm"
+            fi
+        done
     done
-done
+    if [[ "$PREMAKE_FLAGS" == *--renderer=webgl2* ]]; then
+        WEBGL2_INPUTS=(js/webgl2_renderer.js)
+        if [[ "$PREMAKE_FLAGS" != *wasm_threads* ]]; then
+            WEBGL2_INPUTS+=(js/gl_cmd_buffer_lib.js src/gl_cmd_ops.def)
+        fi
+        glue="$OUT_DIR/webgl2_advanced.mjs"
+        if [[ -f "$glue" ]]; then
+            for WEBGL2_INPUT in "${WEBGL2_INPUTS[@]}"; do
+                if [[ "$WEBGL2_INPUT" -nt "$glue" ]]; then
+                    rm -f "$glue" "${glue%.mjs}.wasm"
+                    break
+                fi
+            done
+        fi
+    fi
+fi
 
 # make tracks sources, not flags, so a build dir regenerated with other compile
 # flags would keep objects compiled with the old ones.
 compile_flags() {
     grep -hE '^\s*(DEFINES|INCLUDES|FORCE_INCLUDE|ALL_C(PP|XX)?FLAGS|PERFILE_FLAGS_[0-9]+) ' "$OUT_DIR"/*.make 2>/dev/null || true
 }
+link_flags() {
+    grep -hE '^\s*(ALL_LDFLAGS|LDFLAGS|LIBS) ' "$OUT_DIR"/*.make 2>/dev/null || true
+}
 premake() {
-    local before
+    local before before_link
     before=$(compile_flags)
+    before_link=$(link_flags)
     $PREMAKE "$@" || return
     if [ -n "$before" ] && [ "$before" != "$(compile_flags)" ]; then
         echo "Compile flags changed, rebuilding all of $OUT_DIR"
         rm -rf "$OUT_DIR/obj"
+    elif [ -n "$before_link" ] && [ "$before_link" != "$(link_flags)" ]; then
+        echo "Link flags changed, relinking $OUT_DIR"
+        rm -f "$OUT_DIR"/*.mjs "$OUT_DIR"/*.wasm
     fi
 }
 

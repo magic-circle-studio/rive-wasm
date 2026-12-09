@@ -22,13 +22,19 @@ A mismatch is silent at load time: JS functions are not type-checked when
 imported into wasm, so instantiation succeeds and the fallback calls the wrong
 JS function at first use. Hence a build-time check.
 
-Usage: verify_fallback_abi.py <primary.wasm> <fallback.wasm>
+Builds that link the WebGL2 command buffer (wasm/src/gl_cmd_buffer.cpp) get one
+more check: every GL import must be either batched away or behind a flush
+barrier, so a new GL call can't reach WebGL ahead of queued commands.
+
+Usage: verify_fallback_abi.py [--require-gl-cmd-buffer] <primary.wasm> <fallback.wasm>
 Exits non-zero, naming the offending entries, when the two disagree.
 """
 
 import hashlib
 import io
+import os
 import re
+import struct
 import sys
 
 VALTYPE = {
@@ -117,6 +123,7 @@ class Abi:
         self.imports = {}  # (module, field) -> "func <sig>" / "table" / ...
         self.exports = {}  # name -> "func <sig>" / "table" / ...
         self.segments = []  # [(offset, size, content_sha12)]
+        self.protocol_hashes = set()  # uint32 hashes following 4-byte "RGCB" magic
 
     @property
     def modules(self):
@@ -196,11 +203,230 @@ def read_abi(path):
                 abi.segments.append(
                     (offset, len(payload), hashlib.sha256(payload).hexdigest()[:12])
                 )
+                search_at = 0
+                while True:
+                    idx = payload.find(b"RGCB", search_at)
+                    if idx < 0 or idx + 8 > len(payload):
+                        break
+                    abi.protocol_hashes.add(struct.unpack_from("<I", payload, idx + 4)[0])
+                    search_at = idx + 1
 
     return abi
 
 
-def check(primary, fallback):
+# Explicit non-GL import allowlist for standalone WebGL2 builds that link the GL
+# command buffer. Every WASM import must be classified below, wrapped as a
+# batched/barrier op in gl_cmd_ops.def, or be an Emscripten libwebgl /
+# libhtml5_webgl function (auto-drained in JS by gl_cmd_buffer_lib.js). Any
+# newly introduced import fails the build until explicitly audited.
+GL_CMD_BUF_SAFE_WASI_IMPORTS = {
+    "clock_time_get",
+    "environ_get",
+    "environ_sizes_get",
+    "fd_close",
+    "fd_read",
+    "fd_seek",
+    "fd_write",
+}
+
+GL_CMD_BUF_SAFE_ENV_PREFIXES = (
+    "_embind_",
+    "_emval_",
+    "__syscall_",
+)
+
+EMSCRIPTEN_INVOKE_THUNK_RE = re.compile(r"^invoke_[vijfdp]+$")
+
+GL_CMD_BUF_SAFE_ENV_EXACT = {
+    "_abort_js",
+    "_emscripten_throw_longjmp",
+    "_gmtime_js",
+    "_localtime_js",
+    "_tzset_js",
+    "decode_image",
+    "delete_image",
+    "emscripten_date_now",
+    "emscripten_get_now",
+    "emscripten_resize_heap",
+    "isWindowsBrowser",
+    "rive_gl_cmd_buf_init",
+    "rive_gl_flush_cmd_buf",
+    "wasm_start_image_decode",
+    # Optional standalone WebGL2 scripting (-w) and scriptnet (-n) EM_JS
+    # imports; audited to perform JS scripting/audio/fetch work without WebGL.
+    "rive_script_fetch_abort",
+    "rive_script_fetch_start",
+    "riveWebAttachRunner",
+    "riveWebAttachThreads",
+    "riveWebAudioRefusal",
+    "riveWebAudioSampleRate",
+    "riveWebAudioStart",
+    "riveWebAudioStop",
+    "riveWebCall",
+    "riveWebHasExport",
+    "riveWebJobRun",
+    "riveWebMemoryPages",
+    "riveWebPreparing",
+    "riveWebProcessorEnd",
+    "riveWebProcessorRender",
+    "riveWebProcessorStart",
+    "riveWebRaise",
+    "riveWebReadMemory",
+    "riveWebRegister",
+    "riveWebRelease",
+    "riveWebStart",
+    "riveWebStringLength",
+    "riveWebTimeOrigin",
+    "riveWebWorkerCollect",
+    "riveWebWorkerEnd",
+    "riveWebWorkerStart",
+    "riveWebWorkerWake",
+    "riveWebWriteMemory",
+}
+
+GL_CMD_OPS_ENTRY_RE = re.compile(
+    r"\s*(?:"
+    r'GL_CMD_OP\(\s*([A-Z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*,\s*'
+    r'\(([^()]*)\)\s*,\s*\(([^()]*)\)\s*,\s*"([^"]*)"\s*\)'
+    r'|GL_CMD_CUSTOM_OP\(\s*([A-Z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*,\s*([01])\s*,\s*"([^"]*)"\s*\)'
+    r"|GL_CMD_DIRECT_WRAP\(\s*([A-Za-z0-9_]+)\s*\)"
+    r"|GL_CMD_EM_JS_BARRIER\(\s*([A-Za-z0-9_]+)\s*\)"
+    r"|GL_CMD_JS_DRAIN\(\s*([A-Za-z0-9_]+)\s*\)"
+    r")"
+)
+
+
+def _fnv1a_step(h, text):
+    for b in text.encode("ascii"):
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def read_gl_cmd_ops():
+    """Strictly parse wasm/src/gl_cmd_ops.def.
+
+    Returns (must_not_import, allowed_imports, protocol_hash):
+      must_not_import: batched ops (fallback=0) and direct wrappers that must be
+          intercepted completely by -Wl,--wrap and absent from wasm imports.
+      allowed_imports: batched ops with overflow fallback (fallback=1), explicit
+          C++ EM_JS flush barriers, and GL_CMD_JS_DRAIN entries proven wrapped at
+          link time by gl_cmd_buffer_lib.js.
+      protocol_hash: 32-bit FNV-1a fingerprint over the ordered opcodes and
+          argument read layouts (embedded in .rodata after "RGCB").
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", "gl_cmd_ops.def")
+    with open(path) as f:
+        src = re.sub(r"//[^\n]*", "", f.read())
+
+    must_not_import = set()
+    allowed_imports = set()
+    protocol_hash = 2166136261
+    pos = 0
+    while pos < len(src):
+        if src[pos:].isspace():
+            break
+        m = GL_CMD_OPS_ENTRY_RE.match(src, pos)
+        if not m:
+            snippet = src[pos:].lstrip()[:120]
+            raise RuntimeError("gl_cmd_ops.def: unparsed declaration near: %r" % snippet)
+        pos = m.end()
+        if m.group(1):
+            must_not_import.add(m.group(2))
+            protocol_hash = _fnv1a_step(
+                protocol_hash,
+                "OP:%s:%s:%s\n" % (m.group(1), m.group(2), m.group(6)),
+            )
+        elif m.group(7):
+            if m.group(9) == "1":
+                allowed_imports.add(m.group(8))
+            else:
+                must_not_import.add(m.group(8))
+            protocol_hash = _fnv1a_step(
+                protocol_hash,
+                "CUSTOM:%s:%s:%s:%s\n" % (m.group(7), m.group(8), m.group(9), m.group(10)),
+            )
+        elif m.group(11):
+            must_not_import.add(m.group(11))
+            protocol_hash = _fnv1a_step(protocol_hash, "DIRECT:%s\n" % m.group(11))
+        elif m.group(12):
+            allowed_imports.add(m.group(12))
+            protocol_hash = _fnv1a_step(protocol_hash, "BARRIER:%s\n" % m.group(12))
+        elif m.group(13):
+            allowed_imports.add(m.group(13))
+            protocol_hash = _fnv1a_step(protocol_hash, "DRAIN:%s\n" % m.group(13))
+
+    if not must_not_import:
+        raise RuntimeError("Parsed 0 batched ops from %s" % path)
+    return must_not_import, allowed_imports, protocol_hash
+
+
+def check_gl_command_buffer(label, abi, require_cmd_buffer=False):
+    """Audit every import and the command protocol hash of a command-buffer build.
+
+    Every import must fall into an explicit category:
+      - absent if declared as a non-fallback batched/direct op in gl_cmd_ops.def
+      - declared fallback op, C++ EM_JS barrier, or link-verified GL_CMD_JS_DRAIN
+        entry in gl_cmd_ops.def
+      - explicitly allowlisted non-GL runtime/WASI import
+    """
+    has_flush = ("env", "rive_gl_flush_cmd_buf") in abi.imports
+    has_init = ("env", "rive_gl_cmd_buf_init") in abi.imports
+    if not require_cmd_buffer and not has_flush and not has_init:
+        return []
+    must_not_import, allowed_imports, expected_hash = read_gl_cmd_ops()
+    problems = []
+    if not has_flush:
+        problems.append("%s is a command-buffer build missing rive_gl_flush_cmd_buf import" % label)
+    if not has_init:
+        problems.append("%s is a command-buffer build missing rive_gl_cmd_buf_init import" % label)
+    if expected_hash not in abi.protocol_hashes:
+        problems.append(
+            "%s does not contain expected GL command buffer protocol hash 0x%08x "
+            "(found %s) -- rebuild SIMD and fallback from the same gl_cmd_ops.def"
+            % (
+                label,
+                expected_hash,
+                ", ".join("0x%08x" % h for h in sorted(abi.protocol_hashes)) or "none",
+            )
+        )
+
+    leaked = []
+    unclassified = []
+    for mod, field in sorted(abi.imports):
+        if mod == "wasi_snapshot_preview1":
+            if field not in GL_CMD_BUF_SAFE_WASI_IMPORTS:
+                unclassified.append("%s.%s" % (mod, field))
+            continue
+        if mod != "env":
+            unclassified.append("%s.%s" % (mod, field))
+            continue
+        if field in must_not_import:
+            leaked.append(field)
+            continue
+        if field in allowed_imports:
+            continue
+        if (
+            field in GL_CMD_BUF_SAFE_ENV_EXACT
+            or field.startswith(GL_CMD_BUF_SAFE_ENV_PREFIXES)
+            or EMSCRIPTEN_INVOKE_THUNK_RE.match(field)
+        ):
+            continue
+        unclassified.append("%s.%s" % (mod, field))
+
+    if leaked:
+        problems.append(
+            "%s still imports %d batched/wrapped symbol(s) directly (%s) -- check -Wl,--wrap in premake5.lua"
+            % (label, len(leaked), ", ".join(leaked[:10]))
+        )
+    if unclassified:
+        problems.append(
+            "%s has %d unclassified WASM import(s) (%s) -- audit for GL ordering and add to gl_cmd_ops.def or verify_fallback_abi.py"
+            % (label, len(unclassified), ", ".join(unclassified[:10]))
+        )
+    return problems
+
+
+def check(primary, fallback, require_cmd_buffer=False):
     """Compare two Abi objects, returning a list of incompatibilities."""
     problems = []
 
@@ -300,16 +526,26 @@ def check(primary, fallback):
                 )
                 break
 
+    for label, abi in (("primary", primary), ("fallback", fallback)):
+        problems.extend(check_gl_command_buffer(label, abi, require_cmd_buffer=require_cmd_buffer))
+
     return problems
 
 
 def main(argv):
-    if len(argv) != 3:
-        raise SystemExit("usage: verify_fallback_abi.py <primary.wasm> <fallback.wasm>")
-    primary_path, fallback_path = argv[1], argv[2]
+    args = list(argv[1:])
+    require_cmd_buffer = False
+    if "--require-gl-cmd-buffer" in args:
+        require_cmd_buffer = True
+        args.remove("--require-gl-cmd-buffer")
+    if len(args) != 2:
+        raise SystemExit(
+            "usage: verify_fallback_abi.py [--require-gl-cmd-buffer] <primary.wasm> <fallback.wasm>"
+        )
+    primary_path, fallback_path = args
     primary = read_abi(primary_path)
     fallback = read_abi(fallback_path)
-    problems = check(primary, fallback)
+    problems = check(primary, fallback, require_cmd_buffer=require_cmd_buffer)
 
     if problems:
         print("FAIL: fallback wasm is not ABI-compatible with the primary wasm")
