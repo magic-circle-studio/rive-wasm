@@ -150,6 +150,22 @@ Upstream defaults stay as upstream ships them: deferred decoding and inkbleed
   `canvasFrameDescriptor()` helper, follow the resolved sample count, and skip
   inkbleed while a texture target is active.
 
+### Added in 2.54.0-mc.8
+
+Based on `2.54.0-mc.6` (omitting `2.54.0-mc.7`'s temporary GL command-buffer
+batching, which was retired after Discord fixed its Activity shim).
+
+- **Clear the `RGBA32UI` tessellation target on Arm Mali-G1 GPUs.** Production
+  v4 probe telemetry on vivo `V2515` (`Mali-G1-Ultra MC12`, Android 16 and 17)
+  showed bit-exact tessellation readbacks yet intermittent corruption at 4x,
+  2x, and 1x MSAA and with per-draw `glFinish()`, while explicitly clearing
+  `m_tessellateFBO` before drawing fixed 16/16 frames (and passed 0/8 on 10
+  non-vivo Mali-G1 phones). When `GL_UNMASKED_RENDERER_WEBGL` (or
+  `GL_RENDERER`) matches `Mali-G1` at word boundaries (excluding `Mali-G10`
+  and other Mali-G models), `RenderContextGLImpl::flush` calls
+  `glClearBufferuiv(GL_COLOR, 0, [0, 0, 0, 0])` right after
+  `glInvalidateFramebuffer` on `m_tessellateFBO`.
+
 ## Build
 
 Initialize the source tree, then build only the package Magic Circle ships:

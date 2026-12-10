@@ -62,6 +62,22 @@ async function startServer(rootDirectory) {
         setTimeout(() => response.writeHead(204).end(), 16);
         return;
       }
+      if (url.pathname === "/keepalive") {
+        // Hold off sending headers so --dump-dom's virtual-time idle detector
+        // sees an in-flight request while V8 compiles WASM off-thread; aborted
+        // as soon as the promise settles so later setTimeout() checks run.
+        const timer = setTimeout(() => {
+          if (!response.writableEnded) {
+            response.writeHead(204, { "Cache-Control": "no-store" }).end();
+          }
+        }, 15000);
+        timer.unref();
+        request.on("close", () => {
+          clearTimeout(timer);
+          if (!response.writableEnded) response.end();
+        });
+        return;
+      }
       const relativePath = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
       const path = resolve(rootDirectory, relativePath);
       if (path !== rootDirectory && !path.startsWith(`${rootDirectory}/`)) {
@@ -106,6 +122,19 @@ const testPage = String.raw`<!doctype html>
       }
       function finish(payload) {
         result.textContent = ${JSON.stringify(resultMarker)} + JSON.stringify(payload);
+      }
+
+      // Holds --dump-dom's virtual-time idle detector open while off-thread
+      // work (WASM compilation, image decode, PNG encode) settles, without
+      // keeping a fetch open across setTimeout() or rAF checks.
+      async function holdWhile(promise) {
+        const ac = new AbortController();
+        fetch("/keepalive", { cache: "no-store", signal: ac.signal }).catch(() => {});
+        try {
+          return await promise;
+        } finally {
+          ac.abort();
+        }
       }
 
       function assert(condition, message) {
@@ -671,7 +700,7 @@ const testPage = String.raw`<!doctype html>
       // blit-to-SRV path, matching the default renderer's pixels, under
       // depth-stencil and, when the browser exposes it, coherent PLS.
       async function testIntelD3D11TessellationBlit(createRive, locateFile, plainPixels, testPls) {
-        const intelRive = await createRive({ locateFile });
+        const intelRive = await holdWhile(createRive({ locateFile }));
         const file = await intelRive.load(pathFixture());
         assert(file, "Intel blit fixture failed to load.");
         const board = file.defaultArtboard();
@@ -755,6 +784,104 @@ const testPage = String.raw`<!doctype html>
         intelRive.cleanup?.();
       }
 
+      // Fresh Emscripten modules so GL.stringCache doesn't reuse a prior
+      // UNMASKED_RENDERER_WEBGL string. Verifies Mali-G1 clears the RGBA32UI
+      // tessellation target right after invalidateFramebuffer (under MSAA and,
+      // when exposed, coherent PLS) with pixel-exact parity, and that Mali-G10
+      // and other Mali models do not clear.
+      async function testMaliG1TessellationClear(createRive, locateFile, plainPixels, testPls) {
+        const cases = [
+          { renderer: "Mali-G1-Ultra MC12", expectClear: true, checkPls: testPls },
+          { renderer: "ANGLE (ARM, Mali-G1-Ultra MC12, OpenGL ES 3.2)", expectClear: true, checkPls: false },
+          { renderer: "Mali-G10", expectClear: false, checkPls: false },
+          { renderer: "Mali-G720-Immortalis MC12", expectClear: false, checkPls: false },
+        ];
+        for (const testCase of cases) {
+          const maliRive = await holdWhile(createRive({ locateFile }));
+          const file = await maliRive.load(pathFixture());
+          assert(file, "Mali-G1 fixture failed to load for " + testCase.renderer);
+          const board = file.defaultArtboard();
+          board.advance(0);
+          const run = (hidePls) => {
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = 256;
+            const gl = canvas.getContext("webgl2", {
+              alpha: true, depth: true, stencil: true, antialias: false,
+              premultipliedAlpha: true, preserveDrawingBuffer: true,
+            });
+            assert(gl, "Mali-G1 test has no WebGL2 context.");
+            const origExt = gl.getExtension.bind(gl);
+            const origParam = gl.getParameter.bind(gl);
+            const origAttachParam = gl.getFramebufferAttachmentParameter.bind(gl);
+            const origInvalidate = gl.invalidateFramebuffer.bind(gl);
+            const origClearUiv = gl.clearBufferuiv.bind(gl);
+            const origIsEnabled = gl.isEnabled.bind(gl);
+            const isTessBound = () =>
+              origParam(gl.DRAW_FRAMEBUFFER_BINDING) !== null &&
+              origAttachParam(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) === gl.TEXTURE &&
+              origAttachParam(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) === gl.UNSIGNED_INT;
+            const events = [];
+            gl.getExtension = (name) => {
+              if (hidePls && name === "WEBGL_shader_pixel_local_storage") return null;
+              if (name === "WEBGL_debug_renderer_info") {
+                return origExt(name) ?? { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 };
+              }
+              return origExt(name);
+            };
+            gl.getParameter = (pname) => pname === 0x9246 ? testCase.renderer : origParam(pname);
+            gl.invalidateFramebuffer = (target, attachments) => {
+              if (target !== gl.READ_FRAMEBUFFER && Array.from(attachments).includes(gl.COLOR_ATTACHMENT0) && isTessBound()) {
+                events.push("invalidate");
+              }
+              return origInvalidate(target, attachments);
+            };
+            gl.clearBufferuiv = (buffer, drawbuffer, values, ...rest) => {
+              if (buffer === gl.COLOR && drawbuffer === 0 && isTessBound()) {
+                assert(origIsEnabled(gl.SCISSOR_TEST) === false,
+                  "Expected SCISSOR_TEST disabled before Mali-G1 tess clear.");
+                assert(JSON.stringify(origParam(gl.COLOR_WRITEMASK)) === "[true,true,true,true]",
+                  "Expected full COLOR_WRITEMASK before Mali-G1 tess clear.");
+                assert(JSON.stringify(Array.from(values).slice(0, 4)) === "[0,0,0,0]",
+                  "Expected zero clear color for Mali-G1 tess clear.");
+                events.push("clear");
+              }
+              return origClearUiv(buffer, drawbuffer, values, ...rest);
+            };
+            const renderer = maliRive.makeRenderer(canvas);
+            const target = makeTexture(gl, 256, 256);
+            renderer.setTargetTexture(target, 256, 256);
+            for (let frame = 0; frame < 2; frame++) {
+              events.length = 0;
+              renderer.bindContext();
+              renderer.invalidateGLState();
+              renderer.clear();
+              renderer.save();
+              renderer.saveClipRect(0, 0, 256, 256);
+              board.draw(renderer);
+              renderer.restoreClipRect();
+              renderer.restore();
+              renderer.flush();
+              renderer.unbindGLInternalResources();
+              assert(gl.getError() === gl.NO_ERROR,
+                "Mali-G1 tess test left a WebGL error (" + testCase.renderer + ", hidePls=" + hidePls + ", frame=" + frame + ").");
+              const expected = testCase.expectClear ? ["invalidate", "clear"] : ["invalidate"];
+              assert(JSON.stringify(events) === JSON.stringify(expected),
+                "Unexpected tess clear sequence for " + testCase.renderer + " (hidePls=" + hidePls + ", frame=" + frame + "): " + JSON.stringify(events));
+              assert(countDifferentPixels(plainPixels, readTexturePixels(gl, target, 256, 256)) === 0,
+                "Mali-G1 tess test differed from default renderer (" + testCase.renderer + ", hidePls=" + hidePls + ", frame=" + frame + ").");
+            }
+            renderer.delete();
+            gl.deleteTexture(target);
+            origExt("WEBGL_lose_context")?.loseContext();
+          };
+          run(true);
+          if (testCase.checkPls) run(false);
+          board.delete();
+          file.unref();
+          maliRive.cleanup?.();
+        }
+      }
+
       // A texture-backed image owns its texture, setTargetTexture() reuses one
       // Emscripten GL.textures slot across swaps and clearTargetTexture(), and
       // teardown drops external texture references so they can be collected.
@@ -808,17 +935,22 @@ const testPage = String.raw`<!doctype html>
           surfaceMaterialShaderSource.includes(name)), "The packaged material shader lacks Gold or Rainbow.");
         const { default: createRive } = await import(packageRoot + "webgl2_advanced.mjs");
         const locateFile = () => packageRoot + new URLSearchParams(location.search).get("wasm");
-        const rive = await createRive({ locateFile });
+        const rive = await holdWhile(createRive({ locateFile }));
         const sourceCanvas = new OffscreenCanvas(32, 32);
         const sourceContext = sourceCanvas.getContext("2d");
         sourceContext.fillStyle = "#e0308080";
         sourceContext.fillRect(0, 0, 32, 32);
-        const png = new Uint8Array(await (await sourceCanvas.convertToBlob()).arrayBuffer());
+        const png = new Uint8Array(
+          await holdWhile((await holdWhile(sourceCanvas.convertToBlob())).arrayBuffer())
+        );
         await testDecode(rive, png);
         const { report, plainPixels } = await testDrawing(rive, png);
         await testTextureTeardown(rive);
         rive.cleanup?.();
         await testIntelD3D11TessellationBlit(
+          createRive, locateFile, plainPixels, report.coherentPixelLocalStorage
+        );
+        await testMaliG1TessellationClear(
           createRive, locateFile, plainPixels, report.coherentPixelLocalStorage
         );
         report.passed.unshift("image decoding");
@@ -827,6 +959,9 @@ const testPage = String.raw`<!doctype html>
           report.coherentPixelLocalStorage
             ? "Intel D3D11 tessellation blit (MSAA + PLS)"
             : "Intel D3D11 tessellation blit (MSAA only)",
+          report.coherentPixelLocalStorage
+            ? "Mali-G1 tessellation clear (MSAA + PLS)"
+            : "Mali-G1 tessellation clear (MSAA only)",
         );
         finish({ ok: true, ...report });
       }
